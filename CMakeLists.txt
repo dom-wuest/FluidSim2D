@@ -53,7 +53,9 @@ set( SOURCE_FILE
     src/scenes/windtunnel.cpp
     src/scenes/pressurebox.cpp
     src/scenes/paint.cpp
+    src/recorder.cpp
     include/utils.h
+    include/recorder.h
     include/scenes.h
     include/scenes/windtunnel.h
     include/scenes/pressurebox.h

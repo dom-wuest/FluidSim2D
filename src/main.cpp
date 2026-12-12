@@ -21,6 +21,7 @@
 
 #include "utils.h"
 #include "scenes.h"
+#include "recorder.h"
 
 const int MAX_FRAMES_IN_FLIGHT = 2;
 
@@ -112,7 +113,8 @@ struct DisplayPushConstants {
 
 class FluidSimApplication {
 public:
-	bool run(std::string shaderpath, std::string scenename, unsigned int w, unsigned int h, unsigned int res, unsigned int iter, float dt, std::string outputname) {
+	bool run(std::string shaderpath, std::string scenename, unsigned int w, unsigned int h, unsigned int res, unsigned int iter, float dt, std::string outputname, const RecordSettings& recordSettings) {
+		record = recordSettings;
 		scene = Scenes::SceneManager::instance().createScene(scenename);
 		if (outputname.compare("Dye") == 0) {
 			output = 0;
@@ -141,6 +143,9 @@ public:
 
 		initWindow();
 		initVulkan();
+		if (record.enabled()) {
+			initRecording();
+		}
 		mainLoop();
 		cleanup();
 		return true;
@@ -274,10 +279,30 @@ private:
 
 	uint32_t output = 0; // 0=Dye, 1=Pressure
 
+	// offline video capture: every few simulation steps the swapchain image is copied
+	// into a host visible readback buffer (one per frame in flight) and piped to ffmpeg
+	RecordSettings record;
+	VideoRecorder recorder;
+	std::vector<VkBuffer> readbackBuffers;
+	std::vector<VkDeviceMemory> readbackBuffersMemory;
+	std::vector<void*> readbackMapped;
+	std::vector<bool> capturePending;
+	VkDeviceSize readbackSize = 0;
+	VkExtent2D recordExtent{};
+	uint64_t simStep = 0;
+	uint32_t capturesIssued = 0;
+	uint32_t framesWritten = 0;
+
 	void initWindow() {
 		glfwInit();
 
 		glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
+		if (record.enabled()) {
+			// resizing would restart the simulation and change the video size
+			glfwWindowHint(GLFW_RESIZABLE, GLFW_FALSE);
+			// no title bar, so a video as large as the screen (e.g. 1920x1080) still fits
+			glfwWindowHint(GLFW_DECORATED, GLFW_FALSE);
+		}
 
 		window = glfwCreateWindow(width, height, "Fluid Sim 2D", nullptr, nullptr);
 		glfwSetWindowUserPointer(window, this);
@@ -399,14 +424,20 @@ private:
 			avgFrameTime += (double(lastFrameTime) - avgFrameTime) / numFrames;
 
 			if (numFrames % 1000 == 0) {
-				std::cout << "\33[2K\r";
-				std::cout << "Frametime AVG [ms]:       " << std::setprecision(3) << avgFrameTime;
+				if (!record.enabled()) {
+					std::cout << "\33[2K\r";
+					std::cout << "Frametime AVG [ms]:       " << std::setprecision(3) << avgFrameTime;
+				}
 				numFrames = 0;
 				avgFrameTime = 0.0;
 			}
 		}
 
 		vkDeviceWaitIdle(device);
+
+		if (record.enabled()) {
+			finishRecording();
+		}
 	}
 
 	void cleanupSwapChain() {
@@ -467,6 +498,12 @@ private:
 	void cleanup() {
 
 		cleanupStorageBuffers();
+
+		for (size_t i = 0; i < readbackBuffers.size(); i++) {
+			vkUnmapMemory(device, readbackBuffersMemory[i]);
+			vkDestroyBuffer(device, readbackBuffers[i], nullptr);
+			vkFreeMemory(device, readbackBuffersMemory[i], nullptr);
+		}
 
 		cleanupSwapChain();
 
@@ -538,6 +575,10 @@ private:
 
 		createSwapChain();
 		createImageViews();
+
+		if (record.enabled() && (swapChainExtent.width != recordExtent.width || swapChainExtent.height != recordExtent.height)) {
+			throw std::runtime_error("window size changed during recording");
+		}
 
 		// the new swapchain may have a different number of images
 		if (renderFinishedSemaphores.size() != swapChainImages.size()) {
@@ -746,6 +787,13 @@ private:
 		createInfo.imageExtent = extent;
 		createInfo.imageArrayLayers = 1;
 		createInfo.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+		if (record.enabled()) {
+			// recording copies the swapchain images into a readback buffer
+			if (!(swapChainSupport.capabilities.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
+				throw std::runtime_error("swapchain images cannot be copied on this device, recording is not supported");
+			}
+			createInfo.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+		}
 
 		QueueFamilyIndices indices = findQueueFamilies(physicalDevice);
 		uint32_t queueFamilyIndices[] = { indices.computeFamily.value(), indices.presentFamily.value() };
@@ -1040,6 +1088,124 @@ private:
 			0, 0, nullptr, 0, nullptr, 1, &barrier);
 	}
 
+	static std::string ffmpegPixelFormat(VkFormat format) {
+		switch (format) {
+		case VK_FORMAT_B8G8R8A8_UNORM:
+		case VK_FORMAT_B8G8R8A8_SRGB:
+			return "bgra";
+		case VK_FORMAT_R8G8B8A8_UNORM:
+		case VK_FORMAT_R8G8B8A8_SRGB:
+		case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
+		case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
+			return "rgba";
+		default:
+			throw std::runtime_error("recording is not supported for swapchain format " + std::to_string(format));
+		}
+	}
+
+	void initRecording() {
+		recordExtent = swapChainExtent;
+		if (recordExtent.width != width || recordExtent.height != height) {
+			throw std::runtime_error("the window could not be created with " + std::to_string(width) + "x" + std::to_string(height)
+				+ " pixels (got " + std::to_string(recordExtent.width) + "x" + std::to_string(recordExtent.height)
+				+ "), choose a video size that fits on your screen");
+		}
+		std::string pixelFormat = ffmpegPixelFormat(swapChainImageFormat);
+
+		readbackSize = VkDeviceSize(recordExtent.width) * recordExtent.height * 4;
+		readbackBuffers.resize(MAX_FRAMES_IN_FLIGHT);
+		readbackBuffersMemory.resize(MAX_FRAMES_IN_FLIGHT);
+		readbackMapped.resize(MAX_FRAMES_IN_FLIGHT);
+		capturePending.assign(MAX_FRAMES_IN_FLIGHT, false);
+
+		for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
+			try {
+				// cached host memory is much faster to read from the CPU
+				Utils::createBuffer(physicalDevice, device, readbackSize, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+					VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+					readbackBuffers[i], readbackBuffersMemory[i]);
+			}
+			catch (const std::runtime_error&) {
+				vkDestroyBuffer(device, readbackBuffers[i], nullptr);
+				Utils::createBuffer(physicalDevice, device, readbackSize, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+					VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+					readbackBuffers[i], readbackBuffersMemory[i]);
+			}
+			vkMapMemory(device, readbackBuffersMemory[i], 0, VK_WHOLE_SIZE, 0, &readbackMapped[i]);
+		}
+
+		recorder.open(record, recordExtent.width, recordExtent.height, pixelFormat);
+
+		std::cout << "Recording " << record.frames << " frames (" << float(record.frames) / record.fps << " s at "
+			<< record.fps << " fps, " << record.stepsPerFrame << " simulation steps per frame) to " << record.outputFile << std::endl;
+	}
+
+	// copies the finished swapchain image into the readback buffer and transitions it for presentation
+	void recordCaptureCopy(VkCommandBuffer cmd, VkImage image, VkBuffer readbackBuffer) {
+		recordImageBarrier(cmd, image,
+			VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+			VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+
+		VkBufferImageCopy region{};
+		region.bufferOffset = 0;
+		region.bufferRowLength = 0; // tightly packed
+		region.bufferImageHeight = 0;
+		region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+		region.imageSubresource.mipLevel = 0;
+		region.imageSubresource.baseArrayLayer = 0;
+		region.imageSubresource.layerCount = 1;
+		region.imageOffset = { 0, 0, 0 };
+		region.imageExtent = { recordExtent.width, recordExtent.height, 1 };
+		vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readbackBuffer, 1, &region);
+
+		// make the copied data visible to the host once the frame's fence is signaled
+		VkBufferMemoryBarrier bufferBarrier{};
+		bufferBarrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+		bufferBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		bufferBarrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+		bufferBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		bufferBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		bufferBarrier.buffer = readbackBuffer;
+		bufferBarrier.offset = 0;
+		bufferBarrier.size = VK_WHOLE_SIZE;
+		vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+			0, 0, nullptr, 1, &bufferBarrier, 0, nullptr);
+
+		recordImageBarrier(cmd, image,
+			VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+			0, 0,
+			VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+	}
+
+	// must only be called once the fence of this frame slot has been signaled
+	void writeCapturedFrame(size_t slot) {
+		recorder.writeFrame(readbackMapped[slot], static_cast<size_t>(readbackSize));
+		capturePending[slot] = false;
+		framesWritten++;
+
+		if (framesWritten % record.fps == 0 || framesWritten == record.frames) {
+			std::cout << "\33[2K\r" << "Recorded frames: " << framesWritten << " / " << record.frames << std::flush;
+		}
+	}
+
+	// called after vkDeviceWaitIdle: writes the frames still in flight (oldest first) and finishes the video
+	void finishRecording() {
+		for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
+			size_t slot = (currentFrame + i) % MAX_FRAMES_IN_FLIGHT;
+			if (capturePending[slot]) {
+				writeCapturedFrame(slot);
+			}
+		}
+
+		std::cout << std::endl << "Finishing video..." << std::endl;
+		if (!recorder.close()) {
+			throw std::runtime_error("ffmpeg failed to encode the video, see the ffmpeg output above");
+		}
+		std::cout << "Saved " << framesWritten << " frames (" << float(framesWritten) / record.fps << " s) to "
+			<< record.outputFile << std::endl;
+	}
+
 	void createCommandBuffers() {
 		commandBuffers.resize(MAX_FRAMES_IN_FLIGHT);
 
@@ -1058,7 +1224,7 @@ private:
 		//}
 	}
 
-	void recordCommandBuffer(size_t currentFrame, size_t imageIdx) {
+	void recordCommandBuffer(size_t currentFrame, size_t imageIdx, bool capture) {
 		VkCommandBufferBeginInfo beginInfo{};
 		beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
 
@@ -1225,10 +1391,15 @@ private:
 		vkCmdBindDescriptorSets(commandBuffers[currentFrame], VK_PIPELINE_BIND_POINT_COMPUTE, displayShader.pipelineLayout, 0, 1, &displayDescriptorSets[currentFrame * swapChainImages.size() + imageIdx], 0, nullptr);
 		vkCmdDispatch(commandBuffers[currentFrame], workgroupCountDisplay.x, workgroupCountDisplay.y, 1);
 
-		recordImageBarrier(commandBuffers[currentFrame], swapChainImages[imageIdx],
-			VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-			VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT,
-			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+		if (capture) {
+			recordCaptureCopy(commandBuffers[currentFrame], swapChainImages[imageIdx], readbackBuffers[currentFrame]);
+		}
+		else {
+			recordImageBarrier(commandBuffers[currentFrame], swapChainImages[imageIdx],
+				VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+				VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT,
+				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+		}
 
 		if (vkEndCommandBuffer(commandBuffers[currentFrame]) != VK_SUCCESS) {
 			throw std::runtime_error("failed to record command buffer!");
@@ -1646,6 +1817,11 @@ private:
 
 		vkWaitForFences(device, 1, &inFlightFences[currentFrame], VK_TRUE, UINT64_MAX);
 
+		// the frame previously rendered in this slot is finished, hand its captured image to ffmpeg
+		if (record.enabled() && capturePending[currentFrame]) {
+			writeCapturedFrame(currentFrame);
+		}
+
 		uint32_t imageIndex;
 		VkResult result = vkAcquireNextImageKHR(device, swapChain, UINT64_MAX, imageAvailableSemaphores[currentFrame], VK_NULL_HANDLE, &imageIndex);
 
@@ -1680,11 +1856,23 @@ private:
 
 		vkResetFences(device, 1, &inFlightFences[currentFrame]);
 
+		bool capture = record.enabled() && capturesIssued < record.frames && simStep % record.stepsPerFrame == 0;
+
 		vkResetCommandBuffer(commandBuffers[currentFrame], /*VkCommandBufferResetFlagBits*/ 0);
-		recordCommandBuffer(currentFrame, imageIndex);
+		recordCommandBuffer(currentFrame, imageIndex, capture);
 
 		if (vkQueueSubmit(computeQueue, 1, &submitInfo, inFlightFences[currentFrame]) != VK_SUCCESS) {
 			throw std::runtime_error("failed to submit draw command buffer!");
+		}
+
+		simStep++;
+		if (capture) {
+			capturePending[currentFrame] = true;
+			capturesIssued++;
+			if (capturesIssued == record.frames) {
+				// remaining pending frames are written in finishRecording()
+				glfwSetWindowShouldClose(window, GLFW_TRUE);
+			}
 		}
 
 		VkPresentInfoKHR presentInfo{};
@@ -1947,6 +2135,13 @@ int main(int argc, char* argv[]) {
 		("o,output", "Output to visualize: [Dye, Pressure]", cxxopts::value<std::string>()->default_value("Dye"))
 		("help", "Print usage");
 
+	options.add_options("Video recording (requires ffmpeg)")
+		("record", "Record a video to this file (.mp4 = H.264, .webm = VP9) and exit when done", cxxopts::value<std::string>())
+		("frames", "Number of video frames to record", cxxopts::value<int>()->default_value("600"))
+		("fps", "Frame rate of the video", cxxopts::value<int>()->default_value("60"))
+		("steps-per-frame", "Simulation steps per video frame (higher = faster playback)", cxxopts::value<int>()->default_value("20"))
+		("ffmpeg", "Path to the ffmpeg executable", cxxopts::value<std::string>()->default_value("ffmpeg"));
+
 
 	cxxopts::ParseResult result;
 
@@ -1972,10 +2167,26 @@ int main(int argc, char* argv[]) {
 	float dt = result["dt"].as<float>();
 	std::string outputname = result["output"].as<std::string>();
 
+	RecordSettings record;
+	if (result.count("record")) {
+		record.outputFile = result["record"].as<std::string>();
+		record.ffmpeg = result["ffmpeg"].as<std::string>();
+		int frames = result["frames"].as<int>();
+		int fps = result["fps"].as<int>();
+		int stepsPerFrame = result["steps-per-frame"].as<int>();
+		if (frames < 1 || fps < 1 || stepsPerFrame < 1) {
+			std::cout << "--frames, --fps and --steps-per-frame must be at least 1" << std::endl;
+			exit(1);
+		}
+		record.frames = frames;
+		record.fps = fps;
+		record.stepsPerFrame = stepsPerFrame;
+	}
+
 	FluidSimApplication app;
 
 	try {
-		app.run(path, scenename, width, height, res, iter, dt, outputname);
+		app.run(path, scenename, width, height, res, iter, dt, outputname, record);
 	}
 	catch (const std::exception& e) {
 		std::cerr << e.what() << std::endl;

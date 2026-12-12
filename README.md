@@ -20,6 +20,7 @@ scenes with different boundary conditions | ✔️
 mouse interaction | ✔️
 cli | ✔️
 pressure visualization | ✔️
+video recording | ✔️
 windows support | ✔️
 linux support | ✔️
 
@@ -38,6 +39,7 @@ decouple simulation resolution | ✔️ | support different resolutions for simu
 - Install [Vulkan SDK](https://vulkan.lunarg.com)
 - Install [cmake](https://cmake.org) 3.16 or later
 - Install [Visual Studio](https://visualstudio.microsoft.com) 2019 or later (windows) or [GCC](https://gcc.gnu.org) (linux)
+- Optional: install [FFmpeg](https://ffmpeg.org) to [record videos](#recording-a-video)
 
 ## Compiling
 
@@ -88,11 +90,43 @@ Usage:
   -t, --dt arg      Time per simulation step [s] (default: 0.001)
   -o, --output arg  Output to visualize: [Dye, Pressure] (default: Dye)
       --help        Print usage
+
+ Video recording (requires ffmpeg) options:
+      --record arg           Record a video to this file (.mp4 = H.264, .webm = VP9) and exit when 
+                             done
+      --frames arg           Number of video frames to record (default: 600)
+      --fps arg              Frame rate of the video (default: 60)
+      --steps-per-frame arg  Simulation steps per video frame (higher = faster playback) (default: 
+                             20)
+      --ffmpeg arg           Path to the ffmpeg executable (default: ffmpeg)
 ```
 
 By default the colored dye is displayed (left), but the underlying pressure can be visualized as well (right). Toggle the output by pressing `O` on your keyboard:
 
 ![output dye or pressure](./images/output-dye-pressure.png)
+
+## Recording a video
+
+Recording requires [FFmpeg](https://ffmpeg.org) on your `PATH`:
+
+```sh
+winget install Gyan.FFmpeg   # windows
+sudo apt install ffmpeg      # linux
+```
+
+Example: record 10 s of the Windtunnel scene at 1080p (the window size is the video size):
+
+```sh
+./FluidSimulation2D.exe --width=1920 --height=1080 --record=windtunnel.mp4
+```
+
+Flag | Description | Default
+-----|-------------|--------
+`--record` | output file (`.mp4` = H.264, `.webm` = VP9) | -
+`--frames` | number of video frames | 600
+`--fps` | video frame rate | 60
+`--steps-per-frame` | simulation steps per video frame (playback speed) | 20
+`--ffmpeg` | path to the ffmpeg executable | ffmpeg
 
 ## Technical report
 
