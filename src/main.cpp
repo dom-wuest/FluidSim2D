@@ -122,7 +122,7 @@ public:
 		}
 		else {
 			std::string msg = "Output " + outputname + " does not exist";
-			throw new std::runtime_error(msg.c_str());
+			throw std::runtime_error(msg);
 			return false;
 		}
 
@@ -498,8 +498,8 @@ private:
 		vkDestroyDescriptorSetLayout(device, applyForcesShader.descLayout, nullptr);
 		vkDestroyDescriptorSetLayout(device, addDyeShader.descLayout, nullptr);
 
+		destroyRenderFinishedSemaphores();
 		for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
-			vkDestroySemaphore(device, renderFinishedSemaphores[i], nullptr);
 			vkDestroySemaphore(device, imageAvailableSemaphores[i], nullptr);
 			vkDestroyFence(device, inFlightFences[i], nullptr);
 		}
@@ -538,6 +538,12 @@ private:
 
 		createSwapChain();
 		createImageViews();
+
+		// the new swapchain may have a different number of images
+		if (renderFinishedSemaphores.size() != swapChainImages.size()) {
+			createRenderFinishedSemaphores();
+		}
+		imagesInFlight.assign(swapChainImages.size(), VK_NULL_HANDLE);
 
 		uint32_t sim_width = sim_resolution * width / height;
 
@@ -609,7 +615,7 @@ private:
 	void populateDebugMessengerCreateInfo(VkDebugUtilsMessengerCreateInfoEXT& createInfo) {
 		createInfo = {};
 		createInfo.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
-		createInfo.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+		createInfo.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
 		createInfo.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
 		createInfo.pfnUserCallback = debugCallback;
 	}
@@ -682,6 +688,8 @@ private:
 		}
 
 		VkPhysicalDeviceFeatures deviceFeatures{};
+		// display shader writes to the swapchain image without a fixed format qualifier
+		deviceFeatures.shaderStorageImageWriteWithoutFormat = VK_TRUE;
 		VkDeviceCreateInfo createInfo{};
 		createInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
 
@@ -693,13 +701,8 @@ private:
 		createInfo.enabledExtensionCount = static_cast<uint32_t>(deviceExtensions.size());
 		createInfo.ppEnabledExtensionNames = deviceExtensions.data();
 
-		if (enableValidationLayers) {
-			createInfo.enabledLayerCount = static_cast<uint32_t>(validationLayers.size());
-			createInfo.ppEnabledLayerNames = validationLayers.data();
-		}
-		else {
-			createInfo.enabledLayerCount = 0;
-		}
+		// device layers are deprecated, validation layers are enabled on the instance only
+		createInfo.enabledLayerCount = 0;
 
 		if (vkCreateDevice(physicalDevice, &createInfo, nullptr, &device) != VK_SUCCESS) {
 			throw std::runtime_error("failed to create logical device!");
@@ -1029,7 +1032,7 @@ private:
 		sub.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 		sub.baseArrayLayer = 0;
 		sub.baseMipLevel = 0;
-		sub.layerCount = VK_REMAINING_MIP_LEVELS;
+		sub.layerCount = VK_REMAINING_ARRAY_LAYERS;
 		sub.levelCount = VK_REMAINING_MIP_LEVELS;
 		barrier.subresourceRange = sub;
 
@@ -1234,7 +1237,6 @@ private:
 
 	void createSyncObjects() {
 		imageAvailableSemaphores.resize(MAX_FRAMES_IN_FLIGHT);
-		renderFinishedSemaphores.resize(MAX_FRAMES_IN_FLIGHT);
 		inFlightFences.resize(MAX_FRAMES_IN_FLIGHT);
 		imagesInFlight.resize(swapChainImages.size(), VK_NULL_HANDLE);
 
@@ -1247,11 +1249,35 @@ private:
 
 		for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
 			if (vkCreateSemaphore(device, &semaphoreInfo, nullptr, &imageAvailableSemaphores[i]) != VK_SUCCESS ||
-				vkCreateSemaphore(device, &semaphoreInfo, nullptr, &renderFinishedSemaphores[i]) != VK_SUCCESS ||
 				vkCreateFence(device, &fenceInfo, nullptr, &inFlightFences[i]) != VK_SUCCESS) {
 				throw std::runtime_error("failed to create synchronization objects for a frame!");
 			}
 		}
+
+		createRenderFinishedSemaphores();
+	}
+
+	// One semaphore per swapchain image: the fence of a frame in flight does not cover the
+	// present operation, so a per-frame semaphore could be re-signaled while still in use by present.
+	void createRenderFinishedSemaphores() {
+		destroyRenderFinishedSemaphores();
+
+		VkSemaphoreCreateInfo semaphoreInfo{};
+		semaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+
+		renderFinishedSemaphores.resize(swapChainImages.size());
+		for (size_t i = 0; i < renderFinishedSemaphores.size(); i++) {
+			if (vkCreateSemaphore(device, &semaphoreInfo, nullptr, &renderFinishedSemaphores[i]) != VK_SUCCESS) {
+				throw std::runtime_error("failed to create synchronization objects for a swapchain image!");
+			}
+		}
+	}
+
+	void destroyRenderFinishedSemaphores() {
+		for (auto semaphore : renderFinishedSemaphores) {
+			vkDestroySemaphore(device, semaphore, nullptr);
+		}
+		renderFinishedSemaphores.clear();
 	}
 
 	void createDisplayDescriptorSetLayout() {
@@ -1648,7 +1674,7 @@ private:
 		submitInfo.commandBufferCount = 1;
 		submitInfo.pCommandBuffers = &commandBuffers[currentFrame];
 
-		VkSemaphore signalSemaphores[] = { renderFinishedSemaphores[currentFrame] };
+		VkSemaphore signalSemaphores[] = { renderFinishedSemaphores[imageIndex] };
 		submitInfo.signalSemaphoreCount = 1;
 		submitInfo.pSignalSemaphores = signalSemaphores;
 
@@ -1769,7 +1795,10 @@ private:
 			swapChainAdequate = !swapChainSupport.formats.empty() && !swapChainSupport.presentModes.empty();
 		}
 
-		return indices.isComplete() && extensionsSupported && swapChainAdequate;
+		VkPhysicalDeviceFeatures supportedFeatures;
+		vkGetPhysicalDeviceFeatures(device, &supportedFeatures);
+
+		return indices.isComplete() && extensionsSupported && swapChainAdequate && supportedFeatures.shaderStorageImageWriteWithoutFormat;
 	}
 
 	bool checkDeviceExtensionSupport(VkPhysicalDevice device) {
@@ -1879,23 +1908,14 @@ std::string replace(const std::string& s, const std::string& from, const std::st
 
 int main(int argc, char* argv[]) {
 
-	// Get the last position of '/'
+	// Get the directory of the executable (argv[0] may use '/' or '\\' on windows)
 	std::string aux(argv[0]);
-	// get '/' or '\\' depending on unix/mac or windows.
-#if defined(_WIN32) || defined(WIN32)
-	int pos = aux.rfind('\\');
-#else
-	int pos = aux.rfind('/');
-#endif
-	// Get the path
-	std::string path = aux.substr(0, pos + 1);
+	size_t pos = aux.find_last_of("/\\");
+	std::string path = (pos == std::string::npos) ? "" : aux.substr(0, pos + 1);
 	path = replace(path, "\\", "/");
-	
-#if defined(_WIN32) || defined(WIN32)
-	path = path + "../shaders/";
-#else
+
+	// compiled shaders are placed next to the executable
 	path = path + "shaders/";
-#endif
 
 	cxxopts::Options options("FluidSimulation2D", 
 		"An interactive Vulkan-based fluid simulation in 2D \n"

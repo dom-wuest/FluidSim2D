@@ -40,6 +40,8 @@ function(add_shader TARGET SHADER)
     target_sources(${TARGET} PRIVATE ${current-output-path})
 endfunction(add_shader)
 
+# glm's CMakeLists requires CMake < 3.5 compatibility, which CMake 4.x removed
+set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
 add_subdirectory(libs)
 
 find_package(Vulkan REQUIRED)
@@ -59,6 +61,10 @@ set( SOURCE_FILE
 )
 
 add_executable(${PROJECT_NAME} ${SOURCE_FILE})
+
+# Put the executable directly into the build folder for every generator (VS would otherwise
+# add a per-config subfolder like Release/), so it always sits next to the compiled shaders/
+set_target_properties(${PROJECT_NAME} PROPERTIES RUNTIME_OUTPUT_DIRECTORY $<1:${CMAKE_BINARY_DIR}>)
 
 add_shader(${PROJECT_NAME} shaders/advectDye.comp)
 add_shader(${PROJECT_NAME} shaders/advectVelocity.comp)

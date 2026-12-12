@@ -269,7 +269,7 @@ namespace Utils {
         VkSpecializationInfo specInfo;
         specInfo.mapEntryCount = CAST(specEntries);
         specInfo.pMapEntries = specEntries.data();
-        specInfo.dataSize = CAST(specValues) * sizeof(int) * 2;
+        specInfo.dataSize = specValues.size() * sizeof(int);
         specInfo.pData = specValues.data();
 
         VkPipelineShaderStageCreateInfo shaderStageInfo{};

@@ -52,7 +52,7 @@ This will create a visual studio .sln inside the build folder you just created. 
 
 ```sh
 cmake --build . --config=Release
-./Release/FluidSimulation2D.exe
+./FluidSimulation2D.exe
 ```
 
 ## Usage
